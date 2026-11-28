@@ -1,0 +1,16 @@
+# Python
+backend/venv/
+__pycache__/
+*.pyc
+
+# Secrets: never commit these
+backend/.env
+
+# Generated data (recreated by the app)
+backend/workspace/
+backend/chroma_db/
+backend/codesage.db
+
+# Node
+frontend/node_modules/
+frontend/dist/
