@@ -79,7 +79,7 @@ def build_code_map(repo_id: str, overview: dict) -> str:
     return "\n".join(lines)
 
 
-def generate_roadmap(repo_id: str, level: str, familiar_with: str) -> dict:
+def generate_roadmap(user_id: int, repo_id: str, level: str, familiar_with: str) -> dict:
     repo = get_repository(repo_id)
     root = WORKSPACE_DIR / f"{repo['owner']}__{repo['name']}"
     if not root.exists():
@@ -111,8 +111,8 @@ def generate_roadmap(repo_id: str, level: str, familiar_with: str) -> dict:
         step["id"] = number
         step["key_files"] = [f for f in step["key_files"] if _path_is_real(f["path"], root)]
 
-    save_onboarding(repo_id, level, familiar_with, roadmap)
-    return get_onboarding(repo_id)
+    save_onboarding(user_id, repo_id, level, familiar_with, roadmap)
+    return get_onboarding(user_id, repo_id)
 
 
 def onboarding_view(record: dict) -> dict:

@@ -57,6 +57,34 @@ def init_db() -> None:
             created_at    TEXT NOT NULL
         )
     """)
+    _run("""
+        CREATE TABLE IF NOT EXISTS users (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            email         TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            created_at    TEXT NOT NULL
+        )
+    """)
+    _run("""
+        CREATE TABLE IF NOT EXISTS user_repositories (
+            user_id  INTEGER NOT NULL,
+            repo_id  TEXT NOT NULL,
+            added_at TEXT NOT NULL,
+            PRIMARY KEY (user_id, repo_id)
+        )
+    """)
+    _run("""
+        CREATE TABLE IF NOT EXISTS user_onboarding (
+            user_id       INTEGER NOT NULL,
+            repo_id       TEXT NOT NULL,
+            level         TEXT NOT NULL,
+            familiar_with TEXT DEFAULT '',
+            roadmap       TEXT NOT NULL,
+            completed     TEXT DEFAULT '[]',
+            created_at    TEXT NOT NULL,
+            PRIMARY KEY (user_id, repo_id)
+        )
+    """)
     # Jobs that were running when the server stopped are dead; mark them failed.
     _run("""
         UPDATE repositories
@@ -109,22 +137,78 @@ def list_repositories() -> list[dict]:
     return [_to_dict(r) for r in rows]
 
 
-def save_onboarding(repo_id: str, level: str, familiar_with: str, roadmap: dict) -> None:
-    """Save a new roadmap (replacing any old one) and reset progress."""
+
+
+
+
+def get_user_by_email(email: str) -> dict | None:
+    rows = _run("SELECT * FROM users WHERE email = ?", (email,))
+    return dict(rows[0]) if rows else None
+
+
+def get_user_by_id(user_id: int) -> dict | None:
+    rows = _run("SELECT * FROM users WHERE id = ?", (user_id,))
+    return dict(rows[0]) if rows else None
+
+
+def create_user(email: str, password_hash: str) -> None:
     _run(
-        """
-        INSERT INTO onboarding (repo_id, level, familiar_with, roadmap, completed, created_at)
-        VALUES (?, ?, ?, ?, '[]', ?)
-        ON CONFLICT(repo_id) DO UPDATE SET
-            level = excluded.level, familiar_with = excluded.familiar_with,
-            roadmap = excluded.roadmap, completed = '[]', created_at = excluded.created_at
-        """,
-        (repo_id, level, familiar_with, json.dumps(roadmap), datetime.now(timezone.utc).isoformat()),
+        "INSERT INTO users (email, password_hash, created_at) VALUES (?, ?, ?)",
+        (email, password_hash, datetime.now(timezone.utc).isoformat()),
     )
 
 
-def get_onboarding(repo_id: str) -> dict | None:
-    rows = _run("SELECT * FROM onboarding WHERE repo_id = ?", (repo_id,))
+
+# ---------- Which user owns which repository ----------
+
+def link_repository(user_id: int, repo_id: str) -> None:
+    _run(
+        "INSERT OR IGNORE INTO user_repositories (user_id, repo_id, added_at) VALUES (?, ?, ?)",
+        (user_id, repo_id, datetime.now(timezone.utc).isoformat()),
+    )
+
+
+def user_has_repository(user_id: int, repo_id: str) -> bool:
+    rows = _run(
+        "SELECT 1 FROM user_repositories WHERE user_id = ? AND repo_id = ?", (user_id, repo_id)
+    )
+    return bool(rows)
+
+
+def list_user_repositories(user_id: int) -> list[dict]:
+    rows = _run(
+        """
+        SELECT r.* FROM repositories r
+        JOIN user_repositories ur ON ur.repo_id = r.id
+        WHERE ur.user_id = ?
+        ORDER BY ur.added_at DESC
+        """,
+        (user_id,),
+    )
+    return [_to_dict(r) for r in rows]
+
+
+# ---------- Onboarding roadmap and progress, one per user and repository ----------
+
+def save_onboarding(user_id: int, repo_id: str, level: str, familiar_with: str, roadmap: dict) -> None:
+    """Save a new roadmap (replacing this user's old one) and reset their progress."""
+    _run(
+        """
+        INSERT INTO user_onboarding (user_id, repo_id, level, familiar_with, roadmap, completed, created_at)
+        VALUES (?, ?, ?, ?, ?, '[]', ?)
+        ON CONFLICT(user_id, repo_id) DO UPDATE SET
+            level = excluded.level, familiar_with = excluded.familiar_with,
+            roadmap = excluded.roadmap, completed = '[]', created_at = excluded.created_at
+        """,
+        (user_id, repo_id, level, familiar_with, json.dumps(roadmap),
+         datetime.now(timezone.utc).isoformat()),
+    )
+
+
+def get_onboarding(user_id: int, repo_id: str) -> dict | None:
+    rows = _run(
+        "SELECT * FROM user_onboarding WHERE user_id = ? AND repo_id = ?", (user_id, repo_id)
+    )
     if not rows:
         return None
     data = dict(rows[0])
@@ -133,11 +217,14 @@ def get_onboarding(repo_id: str) -> dict | None:
     return data
 
 
-def set_step_completed(repo_id: str, step_id: int, completed: bool) -> None:
-    record = get_onboarding(repo_id)
+def set_step_completed(user_id: int, repo_id: str, step_id: int, completed: bool) -> None:
+    record = get_onboarding(user_id, repo_id)
     done = set(record["completed"])
     if completed:
         done.add(step_id)
     else:
         done.discard(step_id)
-    _run("UPDATE onboarding SET completed = ? WHERE repo_id = ?", (json.dumps(sorted(done)), repo_id))
+    _run(
+        "UPDATE user_onboarding SET completed = ? WHERE user_id = ? AND repo_id = ?",
+        (json.dumps(sorted(done)), user_id, repo_id),
+    )

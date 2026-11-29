@@ -9,9 +9,10 @@ Paste a public GitHub repository URL, ask questions about the code, and follow a
 - **Cited answers:** every claim points to `file:lines`, and each citation is clickable and shows the code.
 - **Evidence verification:** deterministic citation checks plus an LLM claim check produce a label (strong / moderate / weak / not enough evidence).
 - **Guided onboarding:** repository overview, a roadmap for beginner, intermediate or experienced developers, saved progress, lessons and quizzes.
+- **User accounts:** register and sign in; each user sees only the repositories they added and has their own onboarding progress.
 
 ## Architecture
-React (Vite) -> FastAPI -> ingestion pipeline (GitHub clone, file filter, Tree-sitter, chunker) -> ChromaDB (vectors) + BM25 and symbol index -> hybrid retrieval -> Gemini (answers, overview, roadmap, lessons) -> evidence verifier. SQLite stores repository status, overviews and onboarding progress.
+React (Vite) -> FastAPI -> ingestion pipeline (GitHub clone, file filter, Tree-sitter, chunker) -> ChromaDB (vectors) + BM25 and symbol index -> hybrid retrieval -> Gemini (answers, overview, roadmap, lessons) -> evidence verifier. SQLite stores user accounts, repository status, overviews and onboarding progress.
 
 ## Tech stack
 Python, FastAPI, Tree-sitter, sentence-transformers (all-MiniLM-L6-v2), ChromaDB, rank-bm25, Google Gemini API, SQLite, React, Vite.
@@ -25,7 +26,8 @@ cd backend
 py -3.12 -m venv venv
 .\venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-copy .env.example .env      (then put your key in .env)
+copy .env.example .env      (then put your Gemini key in .env)
+python -c "import secrets; print(secrets.token_hex(32))"      (paste the output as JWT_SECRET in .env)
 uvicorn app.main:app --reload --reload-dir app
 ```
 
@@ -38,4 +40,4 @@ npm run dev
 Open http://localhost:5173
 
 ## Limitations
-Python and JavaScript are parsed syntactically (other file types are split into line windows). Config files such as `.toml` and `requirements.txt` are not indexed. Public repositories only. No user accounts. The claim check is a second LLM's judgement, not proof. Retrieval quality has been tested manually, not benchmarked.
+Python and JavaScript are parsed syntactically (other file types are split into line windows). Config files such as `.toml` and `requirements.txt` are not indexed. Public repositories only. Accounts are basic: email and password only, with no email verification, password reset or login rate limiting. The sign-in token is kept in the browser's local storage. The claim check is a second LLM's judgement, not proof. Retrieval quality has been tested manually, not benchmarked.

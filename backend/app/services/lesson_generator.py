@@ -61,8 +61,8 @@ def _step_chunks(repo_id: str, step: dict, limit: int = 8) -> list[dict]:
     return selected
 
 
-def generate_lesson(repo_id: str, step_id: int) -> dict:
-    record = get_onboarding(repo_id)
+def generate_lesson(user_id: int, repo_id: str, step_id: int) -> dict:
+    record = get_onboarding(user_id, repo_id)
     step = next(s for s in record["roadmap"]["steps"] if s["id"] == step_id)
     chunks = _step_chunks(repo_id, step)
 

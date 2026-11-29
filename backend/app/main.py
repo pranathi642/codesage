@@ -1,21 +1,23 @@
-from fastapi import BackgroundTasks, FastAPI, HTTPException
+from typing import Literal
+
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from typing import Literal
+from app.auth import get_current_user
+from app.auth import router as auth_router
 from app.database import (
-    get_onboarding, get_repository, init_db, list_repositories,
-    set_step_completed, upsert_repository,
+    get_onboarding, get_repository, init_db, link_repository,
+    list_user_repositories, set_step_completed, upsert_repository, user_has_repository,
 )
 from app.services.answer_generator import generate_answer
 from app.services.evidence_verifier import verify_answer
 from app.services.github_loader import parse_github_url
 from app.services.hybrid_search import hybrid_search
-from app.services.pipeline import index_repository
-from app.services.overview_generator import generate_overview
-from app.services.onboarding_generator import generate_roadmap, onboarding_view
 from app.services.lesson_generator import generate_lesson
-
+from app.services.onboarding_generator import generate_roadmap, onboarding_view
+from app.services.overview_generator import generate_overview
+from app.services.pipeline import index_repository
 
 app = FastAPI(
     title="CodeSage API",
@@ -30,6 +32,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(auth_router)
+
 init_db()
 
 
@@ -38,8 +42,16 @@ class RepositoryRequest(BaseModel):
 
 
 class AskRequest(BaseModel):
-    # Field() adds validation rules: FastAPI rejects bad input with a 422 automatically
     question: str = Field(min_length=3, max_length=500)
+
+
+class OnboardingRequest(BaseModel):
+    level: Literal["beginner", "intermediate", "experienced"]
+    familiar_with: str = Field(default="", max_length=300)
+
+
+class StepProgress(BaseModel):
+    completed: bool
 
 
 def _public(repo: dict) -> dict:
@@ -47,11 +59,16 @@ def _public(repo: dict) -> dict:
     return {key: value for key, value in repo.items() if key != "readme"}
 
 
-def _get_ready_repository(repo_id: str) -> dict:
-    """Shared check: the repository must exist and be fully indexed."""
-    repo = get_repository(repo_id)
+def _get_user_repository(repo_id: str, user: dict) -> dict:
+    """The repository must exist AND belong to this user. Otherwise: 404, as if it didn't exist."""
+    repo = get_repository(repo_id) if user_has_repository(user["id"], repo_id) else None
     if repo is None:
         raise HTTPException(status_code=404, detail="Repository not found.")
+    return repo
+
+
+def _get_ready_repository(repo_id: str, user: dict) -> dict:
+    repo = _get_user_repository(repo_id, user)
     if repo["status"] != "ready":
         raise HTTPException(
             status_code=409,
@@ -66,7 +83,11 @@ def health_check():
 
 
 @app.post("/repositories", status_code=202)
-def add_repository(request: RepositoryRequest, background_tasks: BackgroundTasks):
+def add_repository(
+    request: RepositoryRequest,
+    background_tasks: BackgroundTasks,
+    user: dict = Depends(get_current_user),
+):
     try:
         owner, name = parse_github_url(request.url)
     except ValueError as error:
@@ -74,39 +95,41 @@ def add_repository(request: RepositoryRequest, background_tasks: BackgroundTasks
 
     repo_id = f"{owner}__{name}".lower()
     existing = get_repository(repo_id)
-    if existing and existing["status"] not in ("ready", "failed"):
-        raise HTTPException(status_code=409, detail="This repository is already being indexed.")
+
+    # Already indexed (or being indexed) by someone: no need to do the work again, just link it to this user
+    if existing and existing["status"] != "failed":
+        link_repository(user["id"], repo_id)
+        return _public(existing)
 
     upsert_repository(repo_id, owner, name, f"https://github.com/{owner}/{name}")
+    link_repository(user["id"], repo_id)
     background_tasks.add_task(index_repository, repo_id, request.url)
     return _public(get_repository(repo_id))
 
 
 @app.get("/repositories")
-def get_repositories():
-    return [_public(r) for r in list_repositories()]
+def get_repositories(user: dict = Depends(get_current_user)):
+    return [_public(r) for r in list_user_repositories(user["id"])]
 
 
 @app.get("/repositories/{repo_id}")
-def get_repository_status(repo_id: str):
-    repo = get_repository(repo_id)
-    if repo is None:
-        raise HTTPException(status_code=404, detail="Repository not found.")
-    return _public(repo)
+def get_repository_status(repo_id: str, user: dict = Depends(get_current_user)):
+    return _public(_get_user_repository(repo_id, user))
 
 
 @app.post("/repositories/{repo_id}/ask")
-def ask_question(repo_id: str, request: AskRequest):
-    _get_ready_repository(repo_id)
+def ask_question(repo_id: str, request: AskRequest, user: dict = Depends(get_current_user)):
+    _get_ready_repository(repo_id, user)
 
     chunks = hybrid_search(repo_id, request.question, top_k=8)
 
     try:
         answer = generate_answer(request.question, chunks)
     except RuntimeError as error:
-        # Gemini stayed unavailable after all retries
         raise HTTPException(status_code=503, detail=str(error))
+
     verification = verify_answer(answer, chunks)
+
     return {
         "question": request.question,
         "answer": answer,
@@ -128,9 +151,9 @@ def ask_question(repo_id: str, request: AskRequest):
 
 
 @app.get("/repositories/{repo_id}/overview")
-def get_overview(repo_id: str, refresh: bool = False):
+def get_overview(repo_id: str, refresh: bool = False, user: dict = Depends(get_current_user)):
     """Return the saved overview, or generate it the first time (or when refresh=true)."""
-    repo = _get_ready_repository(repo_id)
+    repo = _get_ready_repository(repo_id, user)
     if repo["overview"] and not refresh:
         return repo["overview"]
     try:
@@ -140,23 +163,13 @@ def get_overview(repo_id: str, refresh: bool = False):
     except RuntimeError as error:
         raise HTTPException(status_code=503, detail=str(error))
 
-    
-
-class OnboardingRequest(BaseModel):
-    level: Literal["beginner", "intermediate", "experienced"]
-    familiar_with: str = Field(default="", max_length=300)
-
-
-class StepProgress(BaseModel):
-    completed: bool
-
 
 @app.post("/repositories/{repo_id}/onboarding")
-def create_onboarding(repo_id: str, request: OnboardingRequest):
-    """Generate a roadmap for this repository (replaces any earlier one and resets progress)."""
-    _get_ready_repository(repo_id)
+def create_onboarding(repo_id: str, request: OnboardingRequest, user: dict = Depends(get_current_user)):
+    """Generate this user's roadmap for the repository (replaces their earlier one and resets progress)."""
+    _get_ready_repository(repo_id, user)
     try:
-        record = generate_roadmap(repo_id, request.level, request.familiar_with.strip())
+        record = generate_roadmap(user["id"], repo_id, request.level, request.familiar_with.strip())
     except FileNotFoundError as error:
         raise HTTPException(status_code=410, detail=str(error))
     except RuntimeError as error:
@@ -165,33 +178,34 @@ def create_onboarding(repo_id: str, request: OnboardingRequest):
 
 
 @app.get("/repositories/{repo_id}/onboarding")
-def read_onboarding(repo_id: str):
-    _get_ready_repository(repo_id)
-    record = get_onboarding(repo_id)
+def read_onboarding(repo_id: str, user: dict = Depends(get_current_user)):
+    _get_ready_repository(repo_id, user)
+    record = get_onboarding(user["id"], repo_id)
     if record is None:
         raise HTTPException(status_code=404, detail="No onboarding roadmap yet for this repository.")
     return onboarding_view(record)
 
 
 @app.put("/repositories/{repo_id}/onboarding/steps/{step_id}")
-def update_step(repo_id: str, step_id: int, request: StepProgress):
-    _get_ready_repository(repo_id)
-    record = get_onboarding(repo_id)
+def update_step(
+    repo_id: str, step_id: int, request: StepProgress, user: dict = Depends(get_current_user)
+):
+    _get_ready_repository(repo_id, user)
+    record = get_onboarding(user["id"], repo_id)
     if record is None or step_id not in {s["id"] for s in record["roadmap"]["steps"]}:
         raise HTTPException(status_code=404, detail="Step not found.")
-    set_step_completed(repo_id, step_id, request.completed)
-    return onboarding_view(get_onboarding(repo_id))
-
+    set_step_completed(user["id"], repo_id, step_id, request.completed)
+    return onboarding_view(get_onboarding(user["id"], repo_id))
 
 
 @app.post("/repositories/{repo_id}/onboarding/steps/{step_id}/lesson")
-def step_lesson(repo_id: str, step_id: int):
+def step_lesson(repo_id: str, step_id: int, user: dict = Depends(get_current_user)):
     """Teach one roadmap step: a grounded explanation plus a short quiz."""
-    _get_ready_repository(repo_id)
-    record = get_onboarding(repo_id)
+    _get_ready_repository(repo_id, user)
+    record = get_onboarding(user["id"], repo_id)
     if record is None or step_id not in {s["id"] for s in record["roadmap"]["steps"]}:
         raise HTTPException(status_code=404, detail="Step not found.")
     try:
-        return generate_lesson(repo_id, step_id)
+        return generate_lesson(user["id"], repo_id, step_id)
     except RuntimeError as error:
         raise HTTPException(status_code=503, detail=str(error))
